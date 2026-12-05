@@ -207,38 +207,59 @@ impl<B: BlockchainBackend + 'static> Service<B> {
         request.validate()?;
 
         let hash = request.start_header_hash.clone().try_into()?;
-        let start_header = self
+        let initial_start_header = self
             .db()
             .fetch_header_by_block_hash(hash)
             .await?
-            .ok_or_else(|| Error::StartHeaderHashNotFound)?;
+            .ok_or(Error::StartHeaderHashNotFound)?;
 
         let tip_header = self.db.fetch_tip_header().await?;
+        if initial_start_header.height > tip_header.header().height {
+            return Err(Error::StartHeaderHashNotFound);
+        }
+        let main_start_header = self
+            .db
+            .fetch_header(initial_start_header.height)
+            .await?
+            .ok_or(Error::StartHeaderHashNotFound)?;
+        if main_start_header.hash() != hash {
+            return Err(Error::StartHeaderHashNotFound);
+        }
         // we only allow wallets to ask for a max of 100 blocks at a time and we want to cache the queries to ensure
         // they are in batch of 100 and we want to ensure they request goes to the nearest 100 block height so
         // we can cache all wallet's queries. The next multiple of 100 is excluded, so a batch that ends there hands
         // the wallet a cursor back on the 100-block grid.
-        let increase = (start_header.height.saturating_add(WALLET_MAX_BLOCKS_PER_REQUEST) /
-            WALLET_MAX_BLOCKS_PER_REQUEST)
+        let increase = initial_start_header
+            .height
+            .saturating_add(WALLET_MAX_BLOCKS_PER_REQUEST)
+            .wrapping_div(WALLET_MAX_BLOCKS_PER_REQUEST)
             .saturating_mul(WALLET_MAX_BLOCKS_PER_REQUEST);
         let end_height = cmp::min(tip_header.header().height, increase.saturating_sub(1));
         // pagination
-        let start_header_height = start_header
-            .height
-            .saturating_add(request.page.saturating_mul(request.limit));
-        if start_header_height > tip_header.header().height {
+        let start_header_height = request
+            .page
+            .checked_mul(request.limit)
+            .and_then(|offset| initial_start_header.height.checked_add(offset))
+            .ok_or(Error::HeaderHeightMismatch {
+                start_height: u64::MAX,
+                end_height,
+            })?;
+        if start_header_height > end_height {
             return Err(Error::HeaderHeightMismatch {
-                start_height: start_header.height,
-                end_height: tip_header.header().height,
+                start_height: start_header_height,
+                end_height,
             });
         }
-        let start_header = self
-            .db
-            .fetch_header(start_header_height)
-            .await?
-            .ok_or_else(|| Error::HeaderNotFound {
-                height: start_header_height,
-            })?;
+        let start_header = if start_header_height == initial_start_header.height {
+            main_start_header
+        } else {
+            self.db
+                .fetch_header(start_header_height)
+                .await?
+                .ok_or(Error::HeaderNotFound {
+                    height: start_header_height,
+                })?
+        };
         // fetch utxos
         let mut utxos = vec![];
         let next_page_start_height = start_header.height.saturating_add(request.limit);
@@ -348,9 +369,43 @@ impl<B: BlockchainBackend + 'static> Service<B> {
                 fetched_chunks = fetched_chunks.saturating_add(1);
             }
 
+            if fetched_chunks > request.limit {
+                // This is a special edge case: our request has reached the page limit, and we do not split a block
+                // across two responses. If the overflowing block is the very first block in `utxos`, send it whole so
+                // the caller always makes forward progress; otherwise pop its chunks and resume from it next time.
+                let first_hash = utxos
+                    .first()
+                    .ok_or_else(|| Error::General(anyhow::anyhow!("No utxos founds")))?
+                    .header_hash
+                    .as_slice();
+                if first_hash == current_header_hash.as_slice() {
+                    next_header_to_request = if current_header.height >= tip_header.header().height {
+                        vec![]
+                    } else {
+                        let next_height = current_header.height.saturating_add(1);
+                        self.db
+                            .fetch_header(next_height)
+                            .await?
+                            .ok_or(Error::HeaderNotFound { height: next_height })?
+                            .hash()
+                            .to_vec()
+                    };
+                    has_next_page = false;
+                    break;
+                }
+                next_header_to_request = current_header_hash.to_vec();
+                while utxos
+                    .last()
+                    .is_some_and(|last| last.header_hash.as_slice() == current_header_hash.as_slice())
+                {
+                    utxos.pop();
+                }
+                has_next_page = false;
+                break;
+            }
             if current_header.height >= tip_header.header().height {
                 next_header_to_request = vec![];
-                has_next_page = (end_height.saturating_sub(current_header.height)) > 0;
+                has_next_page = false;
                 break;
             }
             // Below the tip, so the next header exists.
@@ -359,35 +414,7 @@ impl<B: BlockchainBackend + 'static> Service<B> {
                 .db
                 .fetch_header(next_height)
                 .await?
-                .ok_or_else(|| Error::HeaderNotFound { height: next_height })?;
-            if fetched_chunks > request.limit {
-                // This is a special edge case, our request has reached the page limit, but we are also not done with
-                // the block. We also dont want to split up the block over two requests. So we need to ensure that we
-                // remove the partial block we added so that it can be requested fully in the next request. We also dont
-                // want to get in a loop where the block cannot fit into the page limit, so if the block is the same as
-                // the first one, we send it whole even though it exceeds the page. If not we remove it and let it be
-                // sent in the next request.
-                if utxos.first().ok_or(Error::General(anyhow::anyhow!("No utxos founds")))? // should never happen as we always add at least one block
-                    .header_hash ==
-                    current_header_hash.to_vec()
-                {
-                    // special edge case where the first block is also the last block we can send, so we send it
-                    // whole and the next request starts after it
-                    next_header_to_request = next_header.hash().to_vec();
-                    has_next_page = false;
-                    break;
-                }
-                next_header_to_request = current_header_hash.to_vec();
-                while !utxos.is_empty() &&
-                    utxos.last().ok_or(Error::General(anyhow::anyhow!("No utxos found")))? // should never happen as we always add at least one block
-                    .header_hash ==
-                        current_header_hash.to_vec()
-                {
-                    utxos.pop();
-                }
-                has_next_page = false;
-                break;
-            }
+                .ok_or(Error::HeaderNotFound { height: next_height })?;
             if next_height > end_height {
                 next_header_to_request = next_header.hash().to_vec();
                 has_next_page = (end_height.saturating_sub(current_header.height)) > 0;
@@ -1409,5 +1436,116 @@ mod tests {
                 other => panic!("unexpected error: {other:?}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn fetch_utxos_defers_oversized_tip_block_when_not_first_in_page() {
+        use tari_transaction_components::{tari_amount::T, test_helpers::schema_to_transaction, txn_schema};
+
+        use crate::{consensus::BaseNodeConsensusManager, test_helpers::blockchain::TestBlockchain};
+
+        let rules = BaseNodeConsensusManager::builder(Network::LocalNet).build().unwrap();
+        let mut blockchain = TestBlockchain::create(rules);
+        let (_, coinbase_a) = blockchain.add_next_tip(block_spec!("A")).unwrap();
+        let (block_b, _) = blockchain.add_next_tip(block_spec!("B")).unwrap();
+
+        // Tip block C produces multiple output chunks (1 coinbase + 2 tx outputs = 3 chunks when chunk size = 1)
+        let schema = txn_schema!(from: vec![coinbase_a], to: vec![1 * T]);
+        let (txs, _) = schema_to_transaction(&[schema], &blockchain.km);
+        let txs = txs.iter().map(|t| (**t).clone()).collect();
+        let (block_c, _) = blockchain.add_next_tip(block_spec!("C", transactions: txs)).unwrap();
+        let c_chunks = block_c.block().body.outputs().len();
+        assert!(c_chunks > 2);
+
+        let mut service = Service::new(
+            blockchain.db().clone().into(),
+            make_state_machine_handle(),
+            make_mempool_handle(),
+        );
+        service.max_utxo_chunk_size = 1;
+
+        // Starting at B (1 chunk) with limit = 2: B fits, C (tip, >= 3 chunks) pushes total > limit and must be
+        // deferred to `next_header_to_scan` rather than overflowing `limit`.
+        let resp = service
+            .fetch_utxos(sync_request(block_b.hash().to_vec(), 2))
+            .await
+            .unwrap();
+        assert_eq!(resp.blocks.len(), 1, "must not exceed limit when tip block overflows");
+        assert_eq!(resp.blocks[0].height, block_b.height());
+        assert_eq!(resp.next_header_to_scan, block_c.hash().to_vec());
+        assert!(!resp.has_next_page);
+
+        // Next call from `next_header_to_scan` starts at C (oversized first block at tip) and receives C whole
+        let resp_tip = service
+            .fetch_utxos(sync_request(resp.next_header_to_scan, 2))
+            .await
+            .unwrap();
+        assert_eq!(resp_tip.blocks.len(), c_chunks);
+        assert!(resp_tip.blocks.iter().all(|b| b.height == block_c.height()));
+        assert!(resp_tip.next_header_to_scan.is_empty());
+        assert!(!resp_tip.has_next_page);
+    }
+
+    #[tokio::test]
+    async fn fetch_utxos_rejects_page_beyond_batch_end_height_and_reports_paginated_start_height() {
+        use tari_transaction_components::transaction_components::RangeProofType;
+
+        use crate::test_helpers::{
+            BlockSpec,
+            BlockSpecs,
+            blockchain::{TestBlockchain, create_custom_blockchain},
+            create_consensus_rules,
+        };
+
+        let rules = create_consensus_rules();
+        let mut blockchain = TestBlockchain::new(create_custom_blockchain(rules.clone()), rules)
+            .with_coinbase_range_proof_type(RangeProofType::RevealedValue);
+        let mut specs = Vec::with_capacity(105);
+        specs.push(BlockSpec::builder().with_name("B1->GB").finish());
+        for i in 2..=105u64 {
+            let name = format!("B{}->B{}", i, i - 1);
+            specs.push(
+                BlockSpec::builder()
+                    .with_name(Box::leak(name.into_boxed_str()))
+                    .finish(),
+            );
+        }
+        blockchain.append_chain(BlockSpecs::from(specs)).unwrap();
+        let service = Service::new(
+            blockchain.db().clone().into(),
+            make_state_machine_handle(),
+            make_mempool_handle(),
+        );
+        let genesis_hash = blockchain.db().fetch_header(0).unwrap().unwrap().hash().to_vec();
+
+        // Batch from genesis covers heights 0..=99 (end_height = 99), even though tip = 105.
+        // page = 4, limit = 25 -> start_header_height = 100 > end_height (99) must be rejected.
+        let err = service
+            .fetch_utxos(SyncUtxosByBlockRequest {
+                page: 4,
+                ..sync_request(genesis_hash.clone(), 25)
+            })
+            .await
+            .unwrap_err();
+        match err {
+            Error::HeaderHeightMismatch {
+                start_height,
+                end_height,
+            } => {
+                assert_eq!(start_height, 100);
+                assert_eq!(end_height, 99);
+            },
+            other => panic!("expected HeaderHeightMismatch(100, 99), got {other:?}"),
+        }
+
+        // Overflowing page * limit must also be rejected cleanly
+        let err = service
+            .fetch_utxos(SyncUtxosByBlockRequest {
+                page: u64::MAX,
+                ..sync_request(genesis_hash, 2)
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::HeaderHeightMismatch { .. }), "got {err:?}");
     }
 }

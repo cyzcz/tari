@@ -32,7 +32,10 @@ use tari_utilities::ByteArray;
 
 pub use crate::proto::base_node::base_node_service_response::Response as ProtoNodeCommsResponse;
 use crate::{
-    base_node::comms_interface::{FetchMempoolTransactionsResponse, NodeCommsResponse},
+    base_node::{
+        comms_interface::{FetchMempoolTransactionsResponse, NodeCommsResponse},
+        proto::request::MAX_EXCESS_SIGS_PER_REQUEST,
+    },
     proto,
 };
 
@@ -44,6 +47,15 @@ impl TryInto<NodeCommsResponse> for ProtoNodeCommsResponse {
         let response = match self {
             BlockResponse(block) => NodeCommsResponse::Block(Box::new(block.try_into()?)),
             FetchMempoolTransactionsByExcessSigsResponse(response) => {
+                let total_items = response.transactions.len().saturating_add(response.not_found.len());
+                if total_items > MAX_EXCESS_SIGS_PER_REQUEST {
+                    return Err(format!(
+                        "Too many items in FetchMempoolTransactionsResponse: {total_items} ({} transaction(s), {} not \
+                         found), at most {MAX_EXCESS_SIGS_PER_REQUEST} allowed",
+                        response.transactions.len(),
+                        response.not_found.len(),
+                    ));
+                }
                 let transactions = response
                     .transactions
                     .into_iter()
@@ -173,5 +185,45 @@ impl FromIterator<proto::core::HistoricalBlock> for proto::base_node::Historical
         Self {
             blocks: iter.into_iter().collect(),
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    fn response_with_not_found(count: usize) -> ProtoNodeCommsResponse {
+        let sig = PrivateKey::from(1u64).to_vec();
+        ProtoNodeCommsResponse::FetchMempoolTransactionsByExcessSigsResponse(
+            proto::base_node::FetchMempoolTransactionsResponse {
+                transactions: vec![],
+                not_found: vec![sig; count],
+            },
+        )
+    }
+
+    #[test]
+    fn excess_sig_responses_cap_transactions_and_not_found() {
+        let ok: NodeCommsResponse = response_with_not_found(MAX_EXCESS_SIGS_PER_REQUEST)
+            .try_into()
+            .expect("response at the cap should succeed");
+        assert!(matches!(
+            ok,
+            NodeCommsResponse::FetchMempoolTransactionsByExcessSigsResponse(resp)
+                if resp.not_found.len() == MAX_EXCESS_SIGS_PER_REQUEST && resp.transactions.is_empty()
+        ));
+
+        let err = TryInto::<NodeCommsResponse>::try_into(response_with_not_found(MAX_EXCESS_SIGS_PER_REQUEST + 1))
+            .unwrap_err();
+        assert!(err.contains("Too many"), "{err}");
+
+        let too_many_txs = ProtoNodeCommsResponse::FetchMempoolTransactionsByExcessSigsResponse(
+            proto::base_node::FetchMempoolTransactionsResponse {
+                transactions: vec![proto::types::Transaction::default(); MAX_EXCESS_SIGS_PER_REQUEST + 1],
+                not_found: vec![],
+            },
+        );
+        let err = TryInto::<NodeCommsResponse>::try_into(too_many_txs).unwrap_err();
+        assert!(err.contains("Too many"), "{err}");
     }
 }

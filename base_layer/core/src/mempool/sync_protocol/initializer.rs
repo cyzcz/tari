@@ -20,8 +20,6 @@
 //  WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 //  USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-use std::time::Duration;
-
 use log::*;
 use tari_comms::{
     Substream,
@@ -29,7 +27,7 @@ use tari_comms::{
     protocol::{ProtocolExtension, ProtocolExtensionContext, ProtocolExtensionError, ProtocolNotification},
 };
 use tari_service_framework::{ServiceInitializationError, ServiceInitializer, ServiceInitializerContext, async_trait};
-use tokio::{sync::mpsc, time::sleep};
+use tokio::sync::mpsc;
 
 use crate::{
     base_node::{StateMachineHandle, comms_interface::LocalNodeCommsInterface},
@@ -103,28 +101,25 @@ impl ServiceInitializer for MempoolSyncInitializer {
             let shutdown_signal = handles.get_shutdown_signal();
 
             let mut status_watch = state_machine.get_status_info_watch();
-            if !status_watch.borrow().state_info.is_synced() {
+            if !status_watch.borrow_and_update().state_info.is_synced() {
                 debug!(target: LOG_TARGET, "Waiting for node to do initial sync...");
-                let wait_for_initial_sync = async {
-                    while status_watch.changed().await.is_ok() {
-                        if status_watch.borrow().state_info.is_synced() {
+                let mut shutdown = shutdown_signal.clone();
+                tokio::select! {
+                    res = status_watch.wait_for(|status| status.state_info.is_synced()) => {
+                        if res.is_ok() {
                             debug!(
                                 target: LOG_TARGET,
                                 "Initial sync is done. Starting mempool sync protocol"
                             );
-                            break;
+                        } else {
+                            debug!(
+                                target: LOG_TARGET,
+                                "State machine status watch closed before initial sync completed; mempool sync will \
+                                 not start"
+                            );
+                            return;
                         }
-                        trace!(
-                            target: LOG_TARGET,
-                            "Mempool sync still on hold, waiting for node to do initial sync",
-                        );
-                        sleep(Duration::from_secs(30)).await;
-                    }
-                };
-                let mut shutdown = shutdown_signal.clone();
-                tokio::pin!(wait_for_initial_sync);
-                tokio::select! {
-                    () = &mut wait_for_initial_sync => {},
+                    },
                     _ = &mut shutdown => {
                         debug!(
                             target: LOG_TARGET,
@@ -150,5 +145,109 @@ impl ServiceInitializer for MempoolSyncInitializer {
 
         trace!(target: LOG_TARGET, "Mempool sync service initialized");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use std::time::Duration;
+
+    use tari_comms::test_utils::mocks::create_connectivity_mock;
+    use tari_service_framework::{StackBuilder, reply_channel};
+    use tari_shutdown::Shutdown;
+    use tokio::{
+        sync::{broadcast, watch},
+        time::{sleep, timeout},
+    };
+
+    use super::*;
+    use crate::{
+        base_node::state_machine_service::states::{StateInfo, StatusInfo, events_and_states::ListeningInfo},
+        consensus::BaseNodeConsensusManagerBuilder,
+        mempool::MempoolConfig,
+        validation::mocks::MockValidator,
+    };
+
+    fn test_mempool() -> Mempool {
+        let rules = BaseNodeConsensusManagerBuilder::new(tari_common::configuration::Network::LocalNet)
+            .build()
+            .unwrap();
+        Mempool::new(MempoolConfig::default(), rules, Box::new(MockValidator::new(true)))
+    }
+
+    async fn setup_initializer() -> (
+        Shutdown,
+        watch::Sender<StatusInfo>,
+        broadcast::Sender<std::sync::Arc<crate::base_node::comms_interface::BlockEvent>>,
+    ) {
+        let shutdown = Shutdown::new();
+        let (state_tx, _) = broadcast::channel(10);
+        let (status_tx, status_rx) = watch::channel(StatusInfo::new());
+        let state_machine = StateMachineHandle::new(state_tx, status_rx, shutdown.to_signal());
+        let (connectivity, _connectivity_mock) = create_connectivity_mock();
+        let (req_tx, _req_rx) = reply_channel::unbounded();
+        let (block_tx, _block_rx) = reply_channel::unbounded();
+        let (block_event_tx, _) = broadcast::channel(10);
+        let local_nci = LocalNodeCommsInterface::new(req_tx, block_tx, block_event_tx.clone());
+
+        let sync_initializer = MempoolSyncInitializer::new(MempoolServiceConfig::default(), test_mempool());
+        let _handles = StackBuilder::new(shutdown.to_signal())
+            .add_initializer_fn(move |context| {
+                context.register_handle(state_machine);
+                context.register_handle(connectivity);
+                context.register_handle(local_nci);
+                Ok(())
+            })
+            .add_initializer(sync_initializer)
+            .build()
+            .await
+            .unwrap();
+
+        (shutdown, status_tx, block_event_tx)
+    }
+
+    #[tokio::test]
+    async fn closed_status_watch_before_initial_sync_does_not_start_mempool_sync() {
+        let (_shutdown, status_tx, block_event_tx) = setup_initializer().await;
+        // Let the spawned initializer task enter its initial-sync wait
+        tokio::task::yield_now().await;
+        assert_eq!(block_event_tx.receiver_count(), 0);
+
+        // Dropping the status watch sender while unsynced must NOT start MempoolSyncProtocol
+        drop(status_tx);
+        sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            block_event_tx.receiver_count(),
+            0,
+            "MempoolSyncProtocol must not start when status_watch closes before initial sync"
+        );
+    }
+
+    #[tokio::test]
+    async fn intermediate_unsynced_state_update_does_not_stall_mempool_sync_startup() {
+        let mut status_info = StatusInfo::new();
+        let (shutdown, status_tx, block_event_tx) = setup_initializer().await;
+        tokio::task::yield_now().await;
+        sleep(Duration::from_millis(10)).await;
+
+        // Publish an intermediate unsynced state transition, then immediately complete initial sync
+        status_info.state_info = StateInfo::Listening(ListeningInfo::new(false, 0, 0, false));
+        status_tx.send(status_info.clone()).unwrap();
+        sleep(Duration::from_millis(10)).await;
+
+        status_info.state_info = StateInfo::Listening(ListeningInfo::new(true, 0, 0, false));
+        status_tx.send(status_info).unwrap();
+
+        let started_promptly = timeout(Duration::from_millis(500), async {
+            while block_event_tx.receiver_count() == 0 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(
+            started_promptly.is_ok(),
+            "MempoolSyncProtocol stalled instead of starting promptly once initial sync completed"
+        );
+        shutdown.trigger();
     }
 }
