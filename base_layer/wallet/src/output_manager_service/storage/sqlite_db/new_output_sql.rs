@@ -51,6 +51,7 @@ pub struct NewOutputSql {
     pub script: Vec<u8>,
     pub input_data: Vec<u8>,
     pub script_private_key: String,
+    pub script_lock_height: i64,
     pub coinbase_extra: Option<Vec<u8>>,
     pub sender_offset_public_key: Vec<u8>,
     pub metadata_signature_ephemeral_commitment: Vec<u8>,
@@ -99,6 +100,7 @@ impl NewOutputSql {
             script: output.wallet_output.script().to_bytes(),
             input_data: output.wallet_output.input_data().to_bytes(),
             script_private_key: output.wallet_output.script_key_id().to_string(),
+            script_lock_height: output.wallet_output.script_lock_height() as i64,
             coinbase_extra: Some(output.wallet_output.features().coinbase_extra.to_vec()),
             sender_offset_public_key: output.wallet_output.sender_offset_public_key().to_vec(),
             metadata_signature_ephemeral_commitment: output

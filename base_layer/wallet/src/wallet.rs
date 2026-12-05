@@ -529,8 +529,16 @@ where
         payment_id: MemoField,
     ) -> Result<TxId, WalletError> {
         let value = unblinded_output.value;
-        let wallet_output = unblinded_output.to_wallet_output(&self.key_manager_service, MemoField::new_empty())?;
+        let wallet_output = unblinded_output.to_wallet_output(&self.key_manager_service, payment_id.clone())?;
+        let tx_output = wallet_output.to_transaction_output()?;
+        let view_key = self.key_manager_service.get_view_key().pub_key;
+        let tx_id = wallet_output.calculate_tx_id(view_key.as_bytes());
 
+        // As non-rewindable: store the output first so duplicate-output rejections do not leave an orphaned
+        // Imported transaction record in TransactionService.
+        self.output_manager_service
+            .add_unvalidated_output(tx_id, wallet_output.clone(), None)
+            .await?;
         let tx_id = self
             .transaction_service
             .import_utxo_with_status(
@@ -539,17 +547,13 @@ where
                 LegacyImportStatus::Imported,
                 None,
                 None,
-                wallet_output.to_transaction_output()?,
+                tx_output,
                 payment_id,
-                None,
+                Some(tx_id),
                 wallet_output.max_lock_height(),
                 // The memo and output come from outside this wallet, so they are treated like a received output.
                 RecoveryProvenance::DiffieHellman,
             )
-            .await?;
-        // As non-rewindable
-        self.output_manager_service
-            .add_unvalidated_output(tx_id, wallet_output.clone(), None)
             .await?;
         info!(
             target: LOG_TARGET,
@@ -608,6 +612,46 @@ where
             .map_err(WalletError::OutputManagerError)
     }
 
+    async fn submit_self_transaction_or_release(
+        &mut self,
+        tx_id: TxId,
+        tx: tari_transaction_components::transaction_components::Transaction,
+        amount: MicroMinotari,
+        payment_id: MemoField,
+    ) -> Result<TxId, WalletError> {
+        match self
+            .transaction_service
+            .submit_transaction(tx_id, tx, amount, payment_id)
+            .await
+        {
+            Ok(()) => Ok(tx_id),
+            Err(e) => {
+                if !matches!(
+                    e,
+                    crate::transaction_service::error::TransactionServiceError::TransactionTooLarge { .. }
+                ) {
+                    match self.transaction_service.cancel_record_less_transaction(tx_id).await {
+                        Ok(()) |
+                        Err(crate::transaction_service::error::TransactionServiceError::FailedToCancelTransaction(
+                            _,
+                        )) => {},
+                        Err(_) => {
+                            if let Err(oms_err) =
+                                self.output_manager_service.release_unrecorded_transaction(tx_id).await
+                            {
+                                warn!(
+                                    target: LOG_TARGET,
+                                    "Failed to release unrecorded outputs for TxId {tx_id}: {oms_err}"
+                                );
+                            }
+                        },
+                    }
+                }
+                Err(WalletError::TransactionServiceError(e))
+            },
+        }
+    }
+
     /// Do a coin split
     pub async fn coin_split(
         &mut self,
@@ -617,24 +661,14 @@ where
         fee_per_gram: MicroMinotari,
         payment_id: MemoField,
     ) -> Result<TxId, WalletError> {
-        let coin_split_tx = self
+        let (tx_id, split_tx, amount) = self
             .output_manager_service
             .create_coin_split(commitments, amount_per_split, split_count, fee_per_gram)
-            .await;
+            .await
+            .map_err(WalletError::OutputManagerError)?;
 
-        match coin_split_tx {
-            Ok((tx_id, split_tx, amount)) => {
-                let coin_tx = self
-                    .transaction_service
-                    .submit_transaction(tx_id, split_tx, amount, payment_id)
-                    .await;
-                match coin_tx {
-                    Ok(_) => Ok(tx_id),
-                    Err(e) => Err(WalletError::TransactionServiceError(e)),
-                }
-            },
-            Err(e) => Err(WalletError::OutputManagerError(e)),
-        }
+        self.submit_self_transaction_or_release(tx_id, split_tx, amount, payment_id)
+            .await
     }
 
     /// Do a coin split
@@ -645,24 +679,14 @@ where
         fee_per_gram: MicroMinotari,
         payment_id: MemoField,
     ) -> Result<TxId, WalletError> {
-        let coin_split_tx = self
+        let (tx_id, split_tx, amount) = self
             .output_manager_service
             .create_coin_split_even(commitments, split_count, fee_per_gram)
-            .await;
+            .await
+            .map_err(WalletError::OutputManagerError)?;
 
-        match coin_split_tx {
-            Ok((tx_id, split_tx, amount)) => {
-                let coin_tx = self
-                    .transaction_service
-                    .submit_transaction(tx_id, split_tx, amount, payment_id)
-                    .await;
-                match coin_tx {
-                    Ok(_) => Ok(tx_id),
-                    Err(e) => Err(WalletError::TransactionServiceError(e)),
-                }
-            },
-            Err(e) => Err(WalletError::OutputManagerError(e)),
-        }
+        self.submit_self_transaction_or_release(tx_id, split_tx, amount, payment_id)
+            .await
     }
 
     /// Do a coin split
@@ -673,24 +697,14 @@ where
         fee_per_gram: MicroMinotari,
         payment_id: MemoField,
     ) -> Result<TxId, WalletError> {
-        let coin_split_tx = self
+        let (tx_id, split_tx, amount) = self
             .output_manager_service
             .create_coin_split_even(commitments, split_count, fee_per_gram)
-            .await;
+            .await
+            .map_err(WalletError::OutputManagerError)?;
 
-        match coin_split_tx {
-            Ok((tx_id, split_tx, amount)) => {
-                let coin_tx = self
-                    .transaction_service
-                    .submit_transaction(tx_id, split_tx, amount, payment_id)
-                    .await;
-                match coin_tx {
-                    Ok(_) => Ok(tx_id),
-                    Err(e) => Err(WalletError::TransactionServiceError(e)),
-                }
-            },
-            Err(e) => Err(WalletError::OutputManagerError(e)),
-        }
+        self.submit_self_transaction_or_release(tx_id, split_tx, amount, payment_id)
+            .await
     }
 
     pub async fn coin_join(
@@ -703,25 +717,14 @@ where
             MemoField::new_open_from_string(&format!("Coin join {} outputs", commitments.len()), TxType::CoinJoin)
                 .map_err(OutputManagerError::InvalidPaymentIdFormat)?,
         );
-        let coin_join_tx = self
+        let (tx_id, tx, output_value) = self
             .output_manager_service
             .create_coin_join(commitments, fee_per_gram, payment_id.clone())
-            .await;
+            .await
+            .map_err(WalletError::OutputManagerError)?;
 
-        match coin_join_tx {
-            Ok((tx_id, tx, output_value)) => {
-                let coin_tx = self
-                    .transaction_service
-                    .submit_transaction(tx_id, tx, output_value, payment_id)
-                    .await;
-
-                match coin_tx {
-                    Ok(_) => Ok(tx_id),
-                    Err(e) => Err(WalletError::TransactionServiceError(e)),
-                }
-            },
-            Err(e) => Err(WalletError::OutputManagerError(e)),
-        }
+        self.submit_self_transaction_or_release(tx_id, tx, output_value, payment_id)
+            .await
     }
 
     /// Utility function to find out if there is data in the database indicating that there is an incomplete recovery
@@ -890,5 +893,257 @@ mod test {
             load_payload_auth_key(&db, &reloaded).unwrap();
             assert_eq!(reloaded.get_payload_auth_key(), None);
         }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn coin_split_join_release_on_submit_error_and_import_utxo_preserves_memo_and_rejects_duplicates() {
+        use std::sync::Mutex;
+
+        use futures::StreamExt;
+        use tari_common::configuration::Network;
+        use tari_comms::{peer_manager::PeerFeatures, test_utils::node_identity::build_node_identity};
+        use tari_crypto::keys::SecretKey;
+        use tari_script::script;
+        use tari_service_framework::reply_channel;
+        use tari_shutdown::Shutdown;
+        use tari_transaction_components::{
+            test_helpers::{TestParams, create_wallet_output_with_data},
+            transaction_components::Transaction,
+        };
+        use tari_transaction_key_manager::legacy_key_manager::create_new_random_key_manager;
+        use tokio::sync::broadcast;
+
+        use crate::{
+            base_node_service::handle::BaseNodeServiceHandle,
+            config::WalletConfig,
+            connectivity_service::WalletConnectivityHandle,
+            output_manager_service::{
+                error::OutputManagerStorageError,
+                handle::{OutputManagerRequest, OutputManagerResponse},
+                storage::sqlite_db::OutputManagerSqliteDatabase,
+            },
+            transaction_service::{
+                error::TransactionServiceError,
+                handle::{TransactionServiceRequest, TransactionServiceResponse},
+                storage::sqlite_db::TransactionServiceSqliteDatabase,
+            },
+            util::watch::Watch,
+        };
+
+        let temp_dir = tempdir().unwrap();
+        let path = temp_dir.path().join(format!("{}.sqlite3", string(8)));
+        let connection = run_migration_and_create_sqlite_connection(path.to_str().unwrap(), 16).unwrap();
+        let wallet_sqlite = WalletSqliteDatabase::new(connection.clone(), "passphrase".to_string().into()).unwrap();
+        let db = WalletDatabase::new(wallet_sqlite);
+        let output_db = OutputManagerDatabase::new(OutputManagerSqliteDatabase::new(connection));
+        let key_manager = create_new_random_key_manager().await.unwrap();
+
+        let released_tx_ids: Arc<Mutex<Vec<TxId>>> = Arc::new(Mutex::new(Vec::new()));
+        let imported_oms_memos: Arc<Mutex<Vec<MemoField>>> = Arc::new(Mutex::new(Vec::new()));
+        let reject_duplicate_oms = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tx_import_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let released_oms = released_tx_ids.clone();
+        let memos_oms = imported_oms_memos.clone();
+        let dup_oms = reject_duplicate_oms.clone();
+        let (oms_tx, mut oms_rx) = reply_channel::unbounded();
+        tokio::spawn(async move {
+            let mut next_id = 100u64;
+            while let Some(req_ctx) = oms_rx.next().await {
+                let (req, reply) = req_ctx.split();
+                match req {
+                    OutputManagerRequest::CreateCoinSplit(_) |
+                    OutputManagerRequest::CreateCoinSplitEven(_) |
+                    OutputManagerRequest::CreateCoinJoin { .. } => {
+                        let id = TxId::from(next_id);
+                        next_id = next_id.saturating_add(1);
+                        let dummy_tx =
+                            Transaction::new(vec![], vec![], vec![], PrivateKey::default(), PrivateKey::default());
+                        let _ignore = reply.send(Ok(OutputManagerResponse::Transaction((
+                            id,
+                            dummy_tx,
+                            MicroMinotari::from(1_000),
+                        ))));
+                    },
+                    OutputManagerRequest::ReleaseUnrecordedTransaction(id) => {
+                        released_oms.lock().unwrap().push(id);
+                        let _ignore = reply.send(Ok(OutputManagerResponse::TransactionCancelled));
+                    },
+                    OutputManagerRequest::AddUnvalidatedOutput((_id, wo, _prio)) => {
+                        if dup_oms.load(std::sync::atomic::Ordering::SeqCst) {
+                            let _ignore = reply.send(Err(OutputManagerError::OutputManagerStorageError(
+                                OutputManagerStorageError::DuplicateOutput,
+                            )));
+                        } else {
+                            memos_oms.lock().unwrap().push(wo.payment_id().clone());
+                            let _ignore = reply.send(Ok(OutputManagerResponse::OutputAdded));
+                        }
+                    },
+                    other => panic!("unexpected OMS request: {other}"),
+                }
+            }
+        });
+        let (oms_ev_tx, _) = broadcast::channel(8);
+        let output_manager_service = OutputManagerHandle::new(oms_tx, oms_ev_tx);
+
+        let released_ts = released_tx_ids.clone();
+        let tx_imports = tx_import_calls.clone();
+        let (ts_tx, mut ts_rx) = reply_channel::unbounded();
+        tokio::spawn(async move {
+            while let Some(req_ctx) = ts_rx.next().await {
+                let (req, reply) = req_ctx.split();
+                match req {
+                    TransactionServiceRequest::SubmitTransactionToSelf(..) => {
+                        let _ignore = reply.send(Err(TransactionServiceError::ServiceError(
+                            "simulated db insert failure".to_string(),
+                        )));
+                    },
+                    TransactionServiceRequest::CancelRecordLessTransaction(id) => {
+                        released_ts.lock().unwrap().push(id);
+                        let _ignore = reply.send(Ok(TransactionServiceResponse::TransactionCancelled));
+                    },
+                    TransactionServiceRequest::ImportUtxoWithStatus { optional_tx_id, .. } => {
+                        tx_imports.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let _ignore = reply.send(Ok(TransactionServiceResponse::UtxoImported(
+                            optional_tx_id.unwrap_or_else(|| TxId::from(999u64)),
+                        )));
+                    },
+                    other => panic!("unexpected TS request: {other}"),
+                }
+            }
+        });
+        let (ts_ev_tx, _) = broadcast::channel(8);
+        let transaction_service = TransactionServiceHandle::new(ts_tx, ts_ev_tx);
+
+        let (bn_tx, _bn_rx) = reply_channel::unbounded();
+        let (bn_ev_tx, _) = broadcast::channel(8);
+        let base_node_service = BaseNodeServiceHandle::new(bn_tx, bn_ev_tx);
+        let (sc_ev_tx, _) = broadcast::channel(8);
+        let utxo_scanner_service = UtxoScannerHandle::new(
+            sc_ev_tx,
+            Watch::new("unset".to_string()),
+            Watch::new("unset".to_string()),
+        );
+        let dummy_url = Url::parse("http://127.0.0.1:18142").unwrap();
+        let wallet_connectivity = WalletConnectivityHandle::new(<DefaultHttpClientFactory as HttpClientFactory>::new(
+            dummy_url.clone(),
+            dummy_url,
+        ));
+        let shutdown = Shutdown::new();
+
+        let mut wallet: Wallet<
+            WalletSqliteDatabase,
+            TransactionServiceSqliteDatabase,
+            OutputManagerSqliteDatabase,
+            _,
+            DefaultHttpClientFactory,
+        > = Wallet {
+            network: Network::LocalNet.into(),
+            output_manager_service,
+            key_manager_service: key_manager.clone(),
+            transaction_service,
+            wallet_connectivity,
+            base_node_service,
+            utxo_scanner_service,
+            updater_service: None,
+            db,
+            output_db,
+            factories: CryptoFactories::default(),
+            wallet_type: Arc::new(LegacyWalletType::DerivedKeys),
+            config: WalletConfig::default(),
+            shutdown_signal: shutdown.to_signal(),
+            node_identity: build_node_identity(PeerFeatures::COMMUNICATION_NODE),
+            _u: PhantomData,
+            _v: PhantomData,
+        };
+
+        let memo = MemoField::new_open_from_string("split-or-join", TxType::CoinSplit).unwrap();
+        assert!(
+            wallet
+                .coin_split(
+                    vec![],
+                    MicroMinotari::from(100),
+                    2,
+                    MicroMinotari::from(1),
+                    memo.clone()
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            wallet
+                .coin_split_even(vec![], 2, MicroMinotari::from(1), memo.clone())
+                .await
+                .is_err()
+        );
+        assert!(
+            wallet
+                .coin_split_even_with_commitments(vec![], 2, MicroMinotari::from(1), memo)
+                .await
+                .is_err()
+        );
+        assert!(wallet.coin_join(vec![], MicroMinotari::from(1), None).await.is_err());
+
+        assert_eq!(
+            released_tx_ids.lock().unwrap().as_slice(),
+            &[
+                TxId::from(100u64),
+                TxId::from(101u64),
+                TxId::from(102u64),
+                TxId::from(103u64)
+            ],
+            "failed coin_split/coin_join submissions must release unrecorded OMS encumbrances"
+        );
+
+        // Test import_unblinded_output_as_non_rewindable preserves payment_id in OMS and aborts before TS on duplicate
+        let params = TestParams::new(key_manager.key_manager());
+        let sample_wo = create_wallet_output_with_data(
+            script!(Nop).unwrap(),
+            OutputFeatures::default(),
+            &params,
+            MicroMinotari::from(5_000),
+            key_manager.key_manager(),
+        )
+        .unwrap();
+        let sample_txo = sample_wo.to_transaction_output().unwrap();
+        let make_unblinded = || {
+            UnblindedOutput::new_current_version(
+                MicroMinotari::from(5_000),
+                PrivateKey::random(&mut rand::rng()),
+                OutputFeatures::default(),
+                script!(Nop).unwrap(),
+                ExecutionStack::default(),
+                PrivateKey::random(&mut rand::rng()),
+                params.sender_offset_key_pk.clone(),
+                sample_txo.metadata_signature.clone(),
+                0,
+                Covenant::default(),
+                sample_txo.encrypted_data.clone(),
+                MicroMinotari::zero(),
+                sample_txo.proof.clone(),
+            )
+        };
+        let import_memo = MemoField::new_open_from_string("imported-memo", TxType::ImportedUtxoNoneRewindable).unwrap();
+        wallet
+            .import_unblinded_output_as_non_rewindable(make_unblinded(), TariAddress::default(), import_memo.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            imported_oms_memos.lock().unwrap().as_slice(),
+            std::slice::from_ref(&import_memo)
+        );
+        assert_eq!(tx_import_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        reject_duplicate_oms.store(true, std::sync::atomic::Ordering::SeqCst);
+        let dup_err = wallet
+            .import_unblinded_output_as_non_rewindable(make_unblinded(), TariAddress::default(), import_memo)
+            .await;
+        assert!(dup_err.is_err());
+        assert_eq!(
+            tx_import_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "duplicate output in OMS must fail before inserting an orphaned Imported transaction"
+        );
     }
 }

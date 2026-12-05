@@ -260,9 +260,12 @@ impl OutputSql {
             },
 
             UtxoSelectionFilter::SpecificOutputs { commitments } => {
-                query = match commitments.len() {
-                    0 => query,
-                    1 => query.filter(outputs::commitment.eq(commitments.first().expect("Already checked").to_vec())),
+                if commitments.is_empty() {
+                    return Ok(Vec::new());
+                }
+                query = query.filter(outputs::output_type.ne(i32::from(OutputType::Burn.as_byte())));
+                query = match commitments.first() {
+                    Some(first) if commitments.len() == 1 => query.filter(outputs::commitment.eq(first.to_vec())),
                     _ => query.filter(
                         outputs::commitment.eq_any::<Vec<Vec<u8>>>(commitments.iter().map(|c| c.to_vec()).collect()),
                     ),
@@ -307,12 +310,56 @@ impl OutputSql {
                 })?;
         let amounts_from = i64::try_from(range_limit.range.start).unwrap_or(i64::MAX);
         let amounts_to = i64::try_from(range_limit.range.end).unwrap_or(i64::MAX);
+        let i64_min_dust = i64::try_from(selection_criteria.min_dust).unwrap_or(i64::MAX);
 
         let mut query = outputs::table
             .into_boxed()
             .filter(outputs::status.eq(OutputStatus::Unspent as i32))
+            .filter(outputs::value.gt(i64_min_dust))
             .filter(outputs::value.ge(amounts_from))
             .filter(outputs::value.lt(amounts_to));
+
+        match &selection_criteria.filter {
+            UtxoSelectionFilter::Standard => {
+                query = query.filter(
+                    outputs::output_type
+                        .eq(i32::from(OutputType::Standard.as_byte()))
+                        .or(outputs::output_type.eq(i32::from(OutputType::Coinbase.as_byte()))),
+                );
+                if selection_criteria.excluding_onesided {
+                    query = query.filter(outputs::source.ne(OutputSource::OneSided as i32));
+                }
+                if selection_criteria.excluding_multisig {
+                    query = query.filter(outputs::source.ne(OutputSource::Multisig as i32));
+                }
+            },
+            UtxoSelectionFilter::SpecificOutputs { commitments } => {
+                if commitments.is_empty() {
+                    return Ok((Vec::new(), MicroMinotari::zero()));
+                }
+                query = query
+                    .filter(outputs::output_type.ne(i32::from(OutputType::Burn.as_byte())))
+                    .filter(
+                        outputs::commitment.eq_any::<Vec<Vec<u8>>>(commitments.iter().map(|c| c.to_vec()).collect()),
+                    );
+            },
+            UtxoSelectionFilter::MustInclude { commitments } => {
+                query = query.filter(outputs::output_type.ne(i32::from(OutputType::Burn.as_byte())));
+                if commitments.is_empty() {
+                    query = query.filter(
+                        outputs::output_type
+                            .eq(i32::from(OutputType::Standard.as_byte()))
+                            .or(outputs::output_type.eq(i32::from(OutputType::Coinbase.as_byte()))),
+                    );
+                    if selection_criteria.excluding_onesided {
+                        query = query.filter(outputs::source.ne(OutputSource::OneSided as i32));
+                    }
+                    if selection_criteria.excluding_multisig {
+                        query = query.filter(outputs::source.ne(OutputSource::Multisig as i32));
+                    }
+                }
+            },
+        }
 
         // NOTE: Safe mode presets `script_lock_height` and `maturity` filters for all queries
         let i64_tip_height = tip_height.and_then(|h| i64::try_from(h).ok()).unwrap_or(i64::MAX);
@@ -351,6 +398,7 @@ impl OutputSql {
     }
 
     /// Retrieves UTXO counts grouped by the provided ranges
+    #[allow(clippy::cast_sign_loss)]
     pub fn count_outputs_in_ranges(
         selection_criteria: &UtxoSelectionCriteria,
         ranges: &[Range<u64>],
@@ -359,6 +407,7 @@ impl OutputSql {
     ) -> Result<Vec<CoinBucket>, OutputManagerStorageError> {
         let mut result = Vec::with_capacity(ranges.len());
         let i64_tip_height = tip_height.and_then(|h| i64::try_from(h).ok()).unwrap_or(i64::MAX);
+        let i64_min_dust = i64::try_from(selection_criteria.min_dust).unwrap_or(i64::MAX);
 
         for range in ranges {
             let amounts_from = i64::try_from(range.start).unwrap_or(i64::MAX);
@@ -367,8 +416,44 @@ impl OutputSql {
             let mut query = outputs::table
                 .into_boxed()
                 .filter(outputs::status.eq(OutputStatus::Unspent as i32))
+                .filter(outputs::value.gt(i64_min_dust))
                 .filter(outputs::value.ge(amounts_from))
                 .filter(outputs::value.lt(amounts_to));
+
+            match &selection_criteria.filter {
+                UtxoSelectionFilter::Standard => {
+                    query = query.filter(
+                        outputs::output_type
+                            .eq(i32::from(OutputType::Standard.as_byte()))
+                            .or(outputs::output_type.eq(i32::from(OutputType::Coinbase.as_byte()))),
+                    );
+                    if selection_criteria.excluding_onesided {
+                        query = query.filter(outputs::source.ne(OutputSource::OneSided as i32));
+                    }
+                    if selection_criteria.excluding_multisig {
+                        query = query.filter(outputs::source.ne(OutputSource::Multisig as i32));
+                    }
+                },
+                UtxoSelectionFilter::SpecificOutputs { commitments } => {
+                    if commitments.is_empty() {
+                        result.push(CoinBucket {
+                            number_of_outputs: 0,
+                            total_value: 0,
+                            range: range.clone(),
+                        });
+                        continue;
+                    }
+                    query = query
+                        .filter(outputs::output_type.ne(i32::from(OutputType::Burn.as_byte())))
+                        .filter(
+                            outputs::commitment
+                                .eq_any::<Vec<Vec<u8>>>(commitments.iter().map(|c| c.to_vec()).collect()),
+                        );
+                },
+                UtxoSelectionFilter::MustInclude { .. } => {
+                    query = query.filter(outputs::output_type.ne(i32::from(OutputType::Burn.as_byte())));
+                },
+            }
 
             if selection_criteria.mode == UtxoSelectionMode::Safe {
                 query = query
@@ -377,6 +462,10 @@ impl OutputSql {
                     // make sure we account for i64 wrap around to neg
                     .filter(outputs::script_lock_height.ge(0))
                     .filter(outputs::maturity.ge(0));
+            }
+
+            for exclude in &selection_criteria.excluding {
+                query = query.filter(outputs::commitment.ne(exclude.as_bytes()));
             }
 
             // Rust
@@ -454,30 +543,21 @@ impl OutputSql {
 
         query = match selection_criteria.ordering {
             UtxoSelectionOrdering::SmallestFirst => query.then_order_by(outputs::value.asc()),
-            UtxoSelectionOrdering::LargestFirst => query.then_order_by(outputs::value.desc()),
-            UtxoSelectionOrdering::Default => {
-                let max: Option<i64> = outputs::table
-                    .filter(outputs::status.eq(OutputStatus::Unspent as i32))
-                    .filter(outputs::script_lock_height.le(i64_tip_height))
-                    .filter(outputs::maturity.le(i64_tip_height))
-                    // make sure we account for i64 wrap around to neg
-                    .filter(outputs::script_lock_height.ge(0))
-                    .filter(outputs::maturity.ge(0))
-                    .order(outputs::value.desc())
-                    .select(outputs::value)
-                    .first(conn)
-                    .optional()?;
-
-                match max {
-                    Some(max) if amount > max as u64 => query.then_order_by(outputs::value.desc()),
-                    _ => query.then_order_by(outputs::value.asc()),
-                }
+            UtxoSelectionOrdering::LargestFirst | UtxoSelectionOrdering::Default => {
+                query.then_order_by(outputs::value.desc())
             },
         };
 
-        // First, get the must-include outputs
+        // First, get the must-include outputs: only `Unspent` or `EncumberedToBeReceived` (chained CPFP spends) are
+        // eligible, and burned outputs are consensus-unspendable.
         let mut must_include_query = outputs::table
             .into_boxed()
+            .filter(
+                outputs::status
+                    .eq(OutputStatus::Unspent as i32)
+                    .or(outputs::status.eq(OutputStatus::EncumberedToBeReceived as i32)),
+            )
+            .filter(outputs::output_type.ne(i32::from(OutputType::Burn.as_byte())))
             .filter(outputs::value.gt(i64_value))
             .order_by(outputs::spending_priority.desc());
 
@@ -502,18 +582,20 @@ impl OutputSql {
 
         let must_include_outputs: Vec<OutputSql> = must_include_query.load(conn)?;
 
-        // Calculate total value of must-include outputs
-        let must_include_total: i64 = must_include_outputs.iter().map(|o| o.value).sum();
-        let i64_amount = i64::try_from(amount).unwrap_or(i64::MAX);
+        // Calculate total value of must-include outputs without signed overflow
+        let must_include_total: u64 = must_include_outputs
+            .iter()
+            .fold(0u64, |acc, o| acc.saturating_add(u64::try_from(o.value).unwrap_or(0)));
 
         // We cannot do an exact amount, we need more than required because if we do an exact amount, we won't have
         // enough left for fees.
-        if must_include_total > i64_amount {
+        if must_include_total > amount {
             return Ok(must_include_outputs);
         }
 
         // Otherwise, we need additional outputs
-        let remaining_limit = i64::from(TRANSACTION_INPUTS_LIMIT).saturating_sub(must_include_outputs.len() as i64);
+        let must_include_len = i64::try_from(must_include_outputs.len()).unwrap_or(i64::MAX);
+        let remaining_limit = i64::from(TRANSACTION_INPUTS_LIMIT).saturating_sub(must_include_len);
         let mut final_outputs = must_include_outputs;
 
         if remaining_limit > 0 {
@@ -558,10 +640,10 @@ impl OutputSql {
         output_type: OutputType,
         conn: &mut SqliteConnection,
     ) -> Result<Vec<OutputSql>, OutputManagerStorageError> {
-        let res = diesel::sql_query("SELECT * FROM outputs where output_type & $1 = $1 ORDER BY id;")
-            .bind::<diesel::sql_types::Integer, _>(i32::from(output_type.as_byte()))
-            .load(conn)?;
-        Ok(res)
+        Ok(outputs::table
+            .filter(outputs::output_type.eq(i32::from(output_type.as_byte())))
+            .order(outputs::id.asc())
+            .load(conn)?)
     }
 
     pub fn index_unspent(conn: &mut SqliteConnection) -> Result<Vec<OutputSql>, OutputManagerStorageError> {
@@ -658,23 +740,27 @@ impl OutputSql {
         commitments: &[CompressedCommitment],
         conn: &mut SqliteConnection,
     ) -> Result<bool, OutputManagerStorageError> {
+        if commitments.is_empty() {
+            return Ok(true);
+        }
         #[derive(QueryableByName, Clone)]
         struct CountQueryResult {
             #[diesel(sql_type = diesel::sql_types::BigInt)]
             count: i64,
         }
-        let placeholders = commitments
+        let unique_hex: std::collections::BTreeSet<String> = commitments.iter().map(Hex::to_hex).collect();
+        let placeholders = unique_hex
             .iter()
-            .map(|v| format!("x'{}'", v.to_hex()))
+            .map(|hex| format!("x'{hex}'"))
             .collect::<Vec<_>>()
             .join(", ");
         let query = sql_query(format!(
             "SELECT COUNT(*) as count FROM outputs WHERE commitment IN ({placeholders})"
         ));
         let query_result = query.load::<CountQueryResult>(conn)?;
-        let commitments_len = i64::try_from(commitments.len())
+        let commitments_len = i64::try_from(unique_hex.len())
             .map_err(|e| OutputManagerStorageError::ConversionError { reason: e.to_string() })?;
-        Ok(query_result.first().expect("Already checked").count == commitments_len)
+        Ok(query_result.first().is_some_and(|row| row.count == commitments_len))
     }
 
     /// Return the available, time locked, pending incoming and pending outgoing balance
@@ -808,16 +894,17 @@ impl OutputSql {
             #[diesel(sql_type = diesel::sql_types::Text)]
             category: String,
         }
+        let burn_output_type = i32::from(OutputType::Burn.as_byte());
         let balance_query_result = if let Some(current_tip) = current_tip_for_time_lock_calculation {
             let balance_query = sql_query(
                 "SELECT coalesce(sum(value), 0) as amount, 'available_balance' as category \
-                 FROM outputs WHERE status = ? AND maturity <= ? AND maturity >= 0 AND script_lock_height <= ? AND script_lock_height >= 0 AND user_payment_id = ? \
+                 FROM outputs WHERE status = ? AND maturity <= ? AND maturity >= 0 AND script_lock_height <= ? AND script_lock_height >= 0 AND output_type != ? AND user_payment_id = ? \
                  UNION ALL \
                  SELECT coalesce(sum(value), 0) as amount, 'time_locked_balance' as category \
-                 FROM outputs WHERE status = ? AND ((maturity > ? OR maturity < 0 OR script_lock_height > ? OR script_lock_height < 0) AND user_payment_id = ?) \
+                 FROM outputs WHERE status = ? AND (maturity > ? OR maturity < 0 OR script_lock_height > ? OR script_lock_height < 0) AND output_type != ? AND user_payment_id = ? \
                  UNION ALL \
                  SELECT coalesce(sum(value), 0) as amount, 'pending_incoming_balance' as category \
-                 FROM outputs WHERE source != ? AND (status = ? OR status = ? OR status = ?) AND user_payment_id = ? \
+                 FROM outputs WHERE ((source != ? AND status = ?) OR status = ? OR status = ?) AND output_type != ? AND user_payment_id = ? \
                  UNION ALL \
                  SELECT coalesce(sum(value), 0) as amount, 'pending_outgoing_balance' as category \
                  FROM outputs WHERE (status = ? OR status = ? OR status = ?) AND user_payment_id = ?",
@@ -826,17 +913,20 @@ impl OutputSql {
                 .bind::<diesel::sql_types::Integer, _>(OutputStatus::Unspent as i32)
                 .bind::<diesel::sql_types::BigInt, _>(current_tip as i64)
                 .bind::<diesel::sql_types::BigInt, _>(current_tip as i64)
+                .bind::<diesel::sql_types::Integer, _>(burn_output_type)
                 .bind::<diesel::sql_types::Binary, _>(payment_id.clone())
                 // time_locked_balance
                 .bind::<diesel::sql_types::Integer, _>(OutputStatus::Unspent as i32)
                 .bind::<diesel::sql_types::BigInt, _>(current_tip as i64)
                 .bind::<diesel::sql_types::BigInt, _>(current_tip as i64)
+                .bind::<diesel::sql_types::Integer, _>(burn_output_type)
                 .bind::<diesel::sql_types::Binary, _>(payment_id.clone())
                 // pending_incoming_balance
                 .bind::<diesel::sql_types::Integer, _>(OutputSource::Coinbase as i32)
                 .bind::<diesel::sql_types::Integer, _>(OutputStatus::EncumberedToBeReceived as i32)
                 .bind::<diesel::sql_types::Integer, _>(OutputStatus::ShortTermEncumberedToBeReceived as i32)
                 .bind::<diesel::sql_types::Integer, _>(OutputStatus::UnspentMinedUnconfirmed as i32)
+                .bind::<diesel::sql_types::Integer, _>(burn_output_type)
                 .bind::<diesel::sql_types::Binary, _>(payment_id.clone())
                 // pending_outgoing_balance
                 .bind::<diesel::sql_types::Integer, _>(OutputStatus::EncumberedToBeSpent as i32)
@@ -847,22 +937,24 @@ impl OutputSql {
         } else {
             let balance_query = sql_query(
              "SELECT coalesce(sum(value), 0) as amount, 'available_balance' as category \
-             FROM outputs WHERE status = ? AND user_payment_id = ?\
+             FROM outputs WHERE status = ? AND output_type != ? AND user_payment_id = ? \
              UNION ALL \
              SELECT coalesce(sum(value), 0) as amount, 'pending_incoming_balance' as category \
-             FROM outputs WHERE source != ? AND (status = ? OR status = ? OR status = ?) AND user_payment_id = ? \
+             FROM outputs WHERE ((source != ? AND status = ?) OR status = ? OR status = ?) AND output_type != ? AND user_payment_id = ? \
              UNION ALL \
              SELECT coalesce(sum(value), 0) as amount, 'pending_outgoing_balance' as category \
              FROM outputs WHERE (status = ? OR status = ? OR status = ?) AND user_payment_id = ?",
             )
                 // available_balance
                 .bind::<diesel::sql_types::Integer, _>(OutputStatus::Unspent as i32)
+                .bind::<diesel::sql_types::Integer, _>(burn_output_type)
                 .bind::<diesel::sql_types::Binary, _>(payment_id.clone())
                 // pending_incoming_balance
                 .bind::<diesel::sql_types::Integer, _>(OutputSource::Coinbase as i32)
                 .bind::<diesel::sql_types::Integer, _>(OutputStatus::EncumberedToBeReceived as i32)
                 .bind::<diesel::sql_types::Integer, _>(OutputStatus::ShortTermEncumberedToBeReceived as i32)
                 .bind::<diesel::sql_types::Integer, _>(OutputStatus::UnspentMinedUnconfirmed as i32)
+                .bind::<diesel::sql_types::Integer, _>(burn_output_type)
                 .bind::<diesel::sql_types::Binary, _>(payment_id.clone())
                 // pending_outgoing_balance
                 .bind::<diesel::sql_types::Integer, _>(OutputStatus::EncumberedToBeSpent as i32)

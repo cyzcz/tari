@@ -104,6 +104,19 @@ where
             let completed_tx = match self.resources.db.get_completed_transaction(self.tx_id) {
                 Ok(tx) => tx,
                 Err(e) => {
+                    if self
+                        .resources
+                        .db
+                        .get_cancelled_completed_transaction(self.tx_id)
+                        .is_ok()
+                    {
+                        debug!(
+                            target: LOG_TARGET,
+                            "Transaction (TxId: {}) was cancelled externally; stopping broadcast protocol",
+                            self.tx_id
+                        );
+                        return Ok(self.tx_id);
+                    }
                     error!(
                         target: LOG_TARGET,
                         "Cannot find Completed Transaction (TxId: {}) referred to by this Broadcast protocol: {:?}",
@@ -118,19 +131,23 @@ where
             };
 
             if !(completed_tx.status == LegacyTransactionStatus::Completed ||
-                completed_tx.status == LegacyTransactionStatus::Broadcast ||
-                completed_tx.status == LegacyTransactionStatus::MinedUnconfirmed)
+                completed_tx.status == LegacyTransactionStatus::Broadcast)
             {
                 debug!(
                     target: LOG_TARGET,
-                    "Transaction (TxId: {}) no longer in Completed state and will stop being broadcast", self.tx_id
+                    "Transaction (TxId: {}) is in status {:?} and will stop being broadcast",
+                    self.tx_id, completed_tx.status
                 );
                 return Ok(self.tx_id);
             }
             if let Err(e) = check_transaction_size(&completed_tx.transaction, self.tx_id) {
                 let reason = e.error.to_string();
-                self.cancel_and_publish(TxCancellationReason::Oversized, Some(reason))
-                    .await;
+                if !self
+                    .try_cancel_and_publish(TxCancellationReason::Oversized, Some(reason))
+                    .await
+                {
+                    return Ok(self.tx_id);
+                }
                 return Err(e);
             }
 
@@ -152,22 +169,66 @@ where
                             }
                         },
                     }
-                    // Wait out the remainder of the delay before proceeding with next loop
+                    // Wait out the remainder of the delay before proceeding with next loop, while remaining responsive
+                    // to shutdown and live timeout updates.
                     drop(client);
-                    let delay = *timeout_update_receiver.borrow();
-                    sleep(delay).await;
+                    self.wait_next_iteration(&mut timeout_update_receiver, &mut shutdown).await?;
                 },
-                _ = timeout_update_receiver.changed() => {
-                     info!(
-                        target: LOG_TARGET,
-                        "Transaction Broadcast protocol (TxId: {}) timeout updated to {:?}", self.tx_id, timeout_update_receiver.borrow()
-                    );
+                changed = timeout_update_receiver.changed() => {
+                    self.handle_timeout_update(changed, &mut timeout_update_receiver)?;
                 },
                 _ = shutdown.wait() => {
                     info!(target: LOG_TARGET, "Transaction Broadcast Protocol (TxId: {}) shutting down because it received the shutdown signal", self.tx_id);
                     return Err(TransactionServiceProtocolError::new(self.tx_id, TransactionServiceError::Shutdown))
                 },
             }
+        }
+    }
+
+    fn handle_timeout_update(
+        &self,
+        changed: Result<(), watch::error::RecvError>,
+        timeout_update_receiver: &mut watch::Receiver<Duration>,
+    ) -> Result<(), TransactionServiceProtocolError<TxId>> {
+        if changed.is_err() {
+            info!(
+                target: LOG_TARGET,
+                "Transaction Broadcast Protocol (TxId: {}) shutting down because timeout channel closed",
+                self.tx_id
+            );
+            return Err(TransactionServiceProtocolError::new(
+                self.tx_id,
+                TransactionServiceError::Shutdown,
+            ));
+        }
+        info!(
+            target: LOG_TARGET,
+            "Transaction Broadcast protocol (TxId: {}) timeout updated to {:?}",
+            self.tx_id,
+            *timeout_update_receiver.borrow_and_update()
+        );
+        Ok(())
+    }
+
+    async fn wait_next_iteration(
+        &self,
+        timeout_update_receiver: &mut watch::Receiver<Duration>,
+        shutdown: &mut tari_shutdown::ShutdownSignal,
+    ) -> Result<(), TransactionServiceProtocolError<TxId>> {
+        let delay = *timeout_update_receiver.borrow_and_update();
+        tokio::select! {
+            _ = sleep(delay) => Ok(()),
+            changed = timeout_update_receiver.changed() => {
+                self.handle_timeout_update(changed, timeout_update_receiver)
+            },
+            _ = shutdown.wait() => {
+                info!(
+                    target: LOG_TARGET,
+                    "Transaction Broadcast Protocol (TxId: {}) shutting down because it received the shutdown signal",
+                    self.tx_id
+                );
+                Err(TransactionServiceProtocolError::new(self.tx_id, TransactionServiceError::Shutdown))
+            },
         }
     }
 
@@ -238,8 +299,12 @@ where
                 target: LOG_TARGET,
                 "Transaction (TxId: {}) has been rejected: {}, cancelling transaction", self.tx_id, reason
             );
-            self.cancel_and_publish(TxCancellationReason::InvalidTransaction, Some(reason))
-                .await;
+            if !self
+                .try_cancel_and_publish(TxCancellationReason::InvalidTransaction, Some(reason))
+                .await
+            {
+                return Ok(true);
+            }
             return Err(TransactionServiceProtocolError::new(
                 self.tx_id,
                 TransactionServiceError::MempoolRejectionInvalidTransaction,
@@ -293,7 +358,9 @@ where
                 },
             };
 
-            self.cancel_and_publish(reason, response.details).await;
+            if !self.try_cancel_and_publish(reason, response.details).await {
+                return Ok(true);
+            }
 
             return Err(TransactionServiceProtocolError::new(self.tx_id, reason_error));
         } else if response.rejection_reason == TxSubmissionRejectionReason::AlreadyMined {
@@ -303,6 +370,10 @@ where
                  validation protocol.",
                 self.tx_id
             );
+            self.resources
+                .db
+                .broadcast_completed_transaction(self.tx_id)
+                .map_err(|e| TransactionServiceProtocolError::new(self.tx_id, TransactionServiceError::from(e)))?;
         } else {
             info!(
                 target: LOG_TARGET,
@@ -407,8 +478,12 @@ where
                     "Transaction (TxId: {}) has been {}, cancelling transaction",
                     self.tx_id, reason,
                 );
-                self.cancel_and_publish(TxCancellationReason::InvalidTransaction, Some(reason.clone()))
-                    .await;
+                if !self
+                    .try_cancel_and_publish(TxCancellationReason::InvalidTransaction, Some(reason.clone()))
+                    .await
+                {
+                    return Ok(true);
+                }
                 Err(TransactionServiceProtocolError::new(
                     self.tx_id,
                     TransactionServiceError::MempoolRejection { reason },
@@ -445,7 +520,28 @@ where
         }
     }
 
-    async fn cancel_and_publish(&mut self, reason: TxCancellationReason, details: Option<String>) {
+    /// Cancels the transaction and publishes `TransactionCancelled` unless the transaction has concurrently been mined
+    /// or already cancelled by another task.
+    async fn try_cancel_and_publish(&mut self, reason: TxCancellationReason, details: Option<String>) -> bool {
+        match self.resources.db.get_completed_transaction(self.tx_id) {
+            Ok(current_tx) if current_tx.status.is_mined() => {
+                info!(
+                    target: LOG_TARGET,
+                    "Transaction (TxId: {}) is already mined ({:?}); skipping broadcast cancellation ({})",
+                    self.tx_id, current_tx.status, reason
+                );
+                return false;
+            },
+            Ok(_) => {},
+            Err(_) => {
+                debug!(
+                    target: LOG_TARGET,
+                    "Transaction (TxId: {}) is already cancelled or absent; skipping duplicate cancellation ({})",
+                    self.tx_id, reason
+                );
+                return false;
+            },
+        }
         self.cancel_pending_transaction(reason, details.clone()).await;
         let _size = self
             .resources
@@ -461,6 +557,7 @@ where
                     "Error sending event because there are no subscribers: {e:?}",
                 );
             });
+        true
     }
 
     async fn query_or_submit_transaction(
@@ -602,6 +699,7 @@ mod test {
         submit_calls: usize,
         query_calls: usize,
         tip_info_calls: usize,
+        on_submit: Option<Box<dyn FnOnce() + Send>>,
     }
 
     impl Default for MockRpcState {
@@ -629,6 +727,7 @@ mod test {
                 submit_calls: 0,
                 query_calls: 0,
                 tip_info_calls: 0,
+                on_submit: None,
             }
         }
     }
@@ -675,6 +774,9 @@ mod test {
         async fn submit_transaction(&self, _transaction: Transaction) -> Result<TxSubmissionResponse, Error> {
             let mut state = self.state.lock().await;
             state.submit_calls = state.submit_calls.saturating_add(1);
+            if let Some(hook) = state.on_submit.take() {
+                hook();
+            }
             if let Some(next) = state.submit_responses.pop_front() {
                 next.map_err(Error::msg)
             } else {
@@ -1176,5 +1278,199 @@ mod test {
             },
             other => panic!("expected TransactionCancelled event, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn concurrently_mined_transaction_is_not_rejected_on_mempool_double_spend() {
+        use tari_common_types::types::FixedHash;
+
+        let mut harness = setup_harness(Duration::ZERO).await;
+        let tx_id = TxId::from(15u64);
+        let mut tx = make_completed_transaction(tx_id, 1);
+        tx.status = LegacyTransactionStatus::Broadcast;
+        harness.resources.db.insert_completed_transaction(tx_id, tx).unwrap();
+
+        // Simulate TransactionValidationProtocol marking the tx MinedConfirmed right before broadcast protocol
+        // receives a stale/racing DoubleSpend rejection from the mempool.
+        {
+            let mut state = harness.client.state.lock().await;
+            state.submit_responses.push_back(Ok(TxSubmissionResponse {
+                accepted: false,
+                rejection_reason: TxSubmissionRejectionReason::DoubleSpend,
+                is_synced: true,
+                details: Some("inputs spent in block".to_string()),
+            }));
+        }
+        // Have the DB reflect MinedUnconfirmed when execute() starts (which previously kept running!) and then
+        // MinedConfirmed. Even if it starts in Broadcast and becomes MinedConfirmed before cancel_and_publish:
+        harness
+            .resources
+            .db
+            .set_transaction_mined_height(
+                tx_id,
+                50,
+                FixedHash::from([0x55u8; 32]),
+                1_700_000_000,
+                false,
+                LegacyTransactionStatus::Broadcast,
+                50,
+            )
+            .unwrap();
+
+        let protocol = TransactionBroadcastProtocol::new(tx_id, harness.resources.clone(), harness.timeout_rx.clone());
+        let res = protocol.execute().await;
+        assert_eq!(res.unwrap(), tx_id);
+        assert!(harness.cancelled_oms_txs.lock().await.is_empty());
+
+        let stored = harness.resources.db.get_completed_transaction(tx_id).unwrap();
+        assert_eq!(stored.status, LegacyTransactionStatus::MinedUnconfirmed);
+        assert_eq!(stored.cancelled, None);
+        assert!(harness.event_rx.try_recv().is_err());
+
+        // Also verify mid-RPC race: tx starts as Broadcast when execute() reads it, becomes MinedConfirmed while
+        // submit_transaction RPC is in flight, and mempool returns DoubleSpend.
+        let race_tx_id = TxId::from(18u64);
+        let mut race_tx = make_completed_transaction(race_tx_id, 1);
+        race_tx.status = LegacyTransactionStatus::Broadcast;
+        harness
+            .resources
+            .db
+            .insert_completed_transaction(race_tx_id, race_tx)
+            .unwrap();
+        {
+            let db_clone = harness.resources.db.clone();
+            let mut state = harness.client.state.lock().await;
+            state.on_submit = Some(Box::new(move || {
+                db_clone
+                    .set_transaction_mined_height(
+                        race_tx_id,
+                        60,
+                        FixedHash::from([0x66u8; 32]),
+                        1_700_000_000,
+                        true,
+                        LegacyTransactionStatus::Broadcast,
+                        65,
+                    )
+                    .unwrap();
+            }));
+            state.submit_responses.push_back(Ok(TxSubmissionResponse {
+                accepted: false,
+                rejection_reason: TxSubmissionRejectionReason::DoubleSpend,
+                is_synced: true,
+                details: Some("inputs already spent in block 60".to_string()),
+            }));
+        }
+
+        let race_protocol =
+            TransactionBroadcastProtocol::new(race_tx_id, harness.resources.clone(), harness.timeout_rx.clone());
+        assert_eq!(race_protocol.execute().await.unwrap(), race_tx_id);
+        assert!(harness.cancelled_oms_txs.lock().await.is_empty());
+        let race_stored = harness.resources.db.get_completed_transaction(race_tx_id).unwrap();
+        assert_eq!(race_stored.status, LegacyTransactionStatus::MinedConfirmed);
+        assert_eq!(race_stored.cancelled, None);
+        assert!(harness.event_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn already_mined_submission_response_transitions_completed_tx_to_broadcast() {
+        let harness = setup_harness(Duration::from_secs(60)).await;
+        let tx_id = TxId::from(16u64);
+        harness
+            .resources
+            .db
+            .insert_completed_transaction(tx_id, make_completed_transaction(tx_id, 1))
+            .unwrap();
+
+        {
+            let mut state = harness.client.state.lock().await;
+            state.submit_responses.push_back(Ok(TxSubmissionResponse {
+                accepted: false,
+                rejection_reason: TxSubmissionRejectionReason::AlreadyMined,
+                is_synced: true,
+                details: None,
+            }));
+            state.query_responses.push_back(Ok(TxQueryResponse {
+                location: TxLocation::Mined,
+                mined_height: Some(12),
+                mined_header_hash: Some(vec![3u8; 32]),
+                mined_timestamp: Some(1_700_000_000),
+            }));
+        }
+
+        let protocol = TransactionBroadcastProtocol::new(tx_id, harness.resources.clone(), harness.timeout_rx.clone());
+        assert_eq!(protocol.execute().await.unwrap(), tx_id);
+
+        let stored = harness.resources.db.get_completed_transaction(tx_id).unwrap();
+        assert_eq!(stored.status, LegacyTransactionStatus::Broadcast);
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_inter_poll_delay_without_waiting_full_timeout() {
+        let harness = setup_harness(Duration::from_secs(60)).await;
+        let tx_id = TxId::from(17u64);
+        harness
+            .resources
+            .db
+            .insert_completed_transaction(tx_id, make_completed_transaction(tx_id, 1))
+            .unwrap();
+
+        harness._timeout_tx.send(Duration::from_secs(30)).unwrap();
+        {
+            let mut state = harness.client.state.lock().await;
+            state.submit_responses.push_back(Ok(TxSubmissionResponse {
+                accepted: false,
+                rejection_reason: TxSubmissionRejectionReason::None,
+                is_synced: false,
+                details: None,
+            }));
+        }
+
+        let protocol = TransactionBroadcastProtocol::new(tx_id, harness.resources.clone(), harness.timeout_rx.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            harness._shutdown.trigger();
+        });
+
+        let outcome = tokio::time::timeout(Duration::from_millis(500), protocol.execute())
+            .await
+            .expect("shutdown must interrupt inter-poll sleep promptly");
+        assert!(matches!(outcome.unwrap_err().error, TransactionServiceError::Shutdown));
+
+        // Dropping the timeout watch sender (e.g. when TransactionService exits before Shutdown drops) must also
+        // terminate cleanly instead of spinning on RecvError.
+        let harness2 = setup_harness(Duration::from_secs(60)).await;
+        let tx_id2 = TxId::from(19u64);
+        harness2
+            .resources
+            .db
+            .insert_completed_transaction(tx_id2, make_completed_transaction(tx_id2, 1))
+            .unwrap();
+        harness2._timeout_tx.send(Duration::from_secs(30)).unwrap();
+        {
+            let mut state = harness2.client.state.lock().await;
+            state.submit_responses.push_back(Ok(TxSubmissionResponse {
+                accepted: false,
+                rejection_reason: TxSubmissionRejectionReason::None,
+                is_synced: false,
+                details: None,
+            }));
+        }
+        let BroadcastTestHarness {
+            resources,
+            timeout_rx,
+            _timeout_tx,
+            _shutdown,
+            ..
+        } = harness2;
+        let protocol2 = TransactionBroadcastProtocol::new(tx_id2, resources, timeout_rx);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            drop(_timeout_tx);
+        });
+        let outcome2 = tokio::time::timeout(Duration::from_millis(500), protocol2.execute())
+            .await
+            .expect("closed timeout watch must exit without spinning");
+        assert!(matches!(outcome2.unwrap_err().error, TransactionServiceError::Shutdown));
+        drop(_shutdown);
     }
 }

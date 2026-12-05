@@ -2120,3 +2120,352 @@ async fn test_invalid_mask_migration_cancels_faux_records_whatever_their_directi
     assert_eq!(interactive.cancelled, None);
     assert_eq!(interactive.status, LegacyTransactionStatus::MinedConfirmed);
 }
+
+#[tokio::test]
+async fn test_new_output_sql_persists_script_lock_height_across_balance_and_selection() {
+    let (connection, _tempdir) = get_temp_sqlite_database_connection();
+    let db = OutputManagerDatabase::new(OutputManagerSqliteDatabase::new(connection));
+    let key_manager = create_new_random_key_manager().await.unwrap();
+
+    let value = MicroMinotari::from(4_500);
+    let mut uo = make_input(
+        &mut rand::rng(),
+        value,
+        &OutputFeatures::default(),
+        key_manager.key_manager(),
+    );
+    uo.set_script_lock_height(250);
+    let kmo = DbWalletOutput::from_wallet_output(uo, None, OutputSource::Standard, None, None);
+    db.add_unspent_output(kmo.clone(), &key_manager).unwrap();
+    db.mark_outputs_as_unspent(vec![(kmo.hash, true)]).unwrap();
+
+    let loaded = db.fetch_by_commitment(kmo.commitment.clone(), &key_manager).unwrap();
+    assert_eq!(loaded.wallet_output.script_lock_height(), 250);
+    assert_eq!(db.get_timelocked_outputs(200, &key_manager).unwrap().len(), 1);
+    assert!(db.get_timelocked_outputs(250, &key_manager).unwrap().is_empty());
+
+    let balance_locked = db.get_balance(Some(200)).unwrap();
+    assert_eq!(balance_locked.available_balance, MicroMinotari::zero());
+    assert_eq!(balance_locked.time_locked_balance, Some(value));
+
+    let spendable_before_unlock = db
+        .fetch_unspent_outputs_for_spending(
+            &UtxoSelectionCriteria::default(),
+            MicroMinotari::from(1_000),
+            Some(200),
+            &key_manager,
+        )
+        .unwrap();
+    assert!(spendable_before_unlock.is_empty());
+
+    let spendable_after_unlock = db
+        .fetch_unspent_outputs_for_spending(
+            &UtxoSelectionCriteria::default(),
+            MicroMinotari::from(1_000),
+            Some(250),
+            &key_manager,
+        )
+        .unwrap();
+    assert_eq!(spendable_after_unlock.len(), 1);
+}
+
+#[tokio::test]
+async fn test_index_by_output_type_matches_exact_enum_discriminant() {
+    use tari_transaction_components::transaction_components::OutputType;
+
+    let (connection, _tempdir) = get_temp_sqlite_database_connection();
+    let backend = OutputManagerSqliteDatabase::new(connection);
+    let key_manager = create_new_random_key_manager().await.unwrap();
+    let db = OutputManagerDatabase::new(backend.clone());
+
+    let output_types = [
+        OutputType::Standard,
+        OutputType::Coinbase,
+        OutputType::Burn,
+        OutputType::ValidatorNodeRegistration,
+        OutputType::SidechainCheckpoint,
+        OutputType::SidechainProof,
+        OutputType::ValidatorNodeExit,
+    ];
+    for (idx, output_type) in output_types.iter().copied().enumerate() {
+        let features = OutputFeatures {
+            output_type,
+            ..Default::default()
+        };
+        let uo = make_input(
+            &mut rand::rng(),
+            MicroMinotari::from(1_000 + idx as u64),
+            &features,
+            key_manager.key_manager(),
+        );
+        let kmo = DbWalletOutput::from_wallet_output(uo, None, OutputSource::Standard, None, None);
+        db.add_unspent_output(kmo, &key_manager).unwrap();
+    }
+
+    for output_type in output_types {
+        let matched = backend.fetch_with_features(output_type, &key_manager).unwrap();
+        assert_eq!(
+            matched.len(),
+            1,
+            "fetch_with_features({output_type:?}) must match exactly one row"
+        );
+        assert_eq!(matched[0].wallet_output.features().output_type, output_type);
+    }
+}
+
+#[tokio::test]
+async fn test_specific_empty_commitments_returns_empty_and_excludes_burn() {
+    use tari_transaction_components::transaction_components::OutputType;
+
+    let (connection, _tempdir) = get_temp_sqlite_database_connection();
+    let db = OutputManagerDatabase::new(OutputManagerSqliteDatabase::new(connection));
+    let key_manager = create_new_random_key_manager().await.unwrap();
+
+    let std_uo = make_input(
+        &mut rand::rng(),
+        MicroMinotari::from(5_000),
+        &OutputFeatures::default(),
+        key_manager.key_manager(),
+    );
+    let std_kmo = DbWalletOutput::from_wallet_output(std_uo, None, OutputSource::Standard, None, None);
+    db.add_unspent_output(std_kmo.clone(), &key_manager).unwrap();
+
+    let burn_features = OutputFeatures {
+        output_type: OutputType::Burn,
+        ..Default::default()
+    };
+    let burn_uo = make_input(
+        &mut rand::rng(),
+        MicroMinotari::from(5_000),
+        &burn_features,
+        key_manager.key_manager(),
+    );
+    let burn_kmo = DbWalletOutput::from_wallet_output(burn_uo, None, OutputSource::Burn, None, None);
+    db.add_unspent_output(burn_kmo.clone(), &key_manager).unwrap();
+    db.mark_outputs_as_unspent(vec![(std_kmo.hash, true), (burn_kmo.hash, true)])
+        .unwrap();
+
+    let empty_specific = db
+        .fetch_unspent_outputs_for_spending(
+            &UtxoSelectionCriteria::specific(vec![]),
+            MicroMinotari::from(1_000),
+            None,
+            &key_manager,
+        )
+        .unwrap();
+    assert!(
+        empty_specific.is_empty(),
+        "empty SpecificOutputs must not sweep wallet UTXOs"
+    );
+
+    let burn_specific = db
+        .fetch_unspent_outputs_for_spending(
+            &UtxoSelectionCriteria::specific(vec![burn_kmo.commitment]),
+            MicroMinotari::from(1_000),
+            None,
+            &key_manager,
+        )
+        .unwrap();
+    assert!(burn_specific.is_empty(), "SpecificOutputs must not select Burn outputs");
+}
+
+#[tokio::test]
+async fn test_must_include_rejects_non_spendable_statuses_and_burn_outputs() {
+    use tari_transaction_components::transaction_components::OutputType;
+
+    let (connection, _tempdir) = get_temp_sqlite_database_connection();
+    let db = OutputManagerDatabase::new(OutputManagerSqliteDatabase::new(connection.clone()));
+    let key_manager = create_new_random_key_manager().await.unwrap();
+
+    let set_status = |kmo: &DbWalletOutput, status: OutputStatus| {
+        let mut conn = connection.get_pooled_connection().unwrap();
+        diesel::update(outputs::table.filter(outputs::commitment.eq(&kmo.commitment.to_vec())))
+            .set(outputs::status.eq(status as i32))
+            .execute(&mut conn)
+            .unwrap();
+    };
+
+    let spent = add_mask_test_output(&db, &key_manager, 2_000);
+    set_status(&spent, OutputStatus::Spent);
+    let invalid = add_mask_test_output(&db, &key_manager, 2_000);
+    set_status(&invalid, OutputStatus::Invalid);
+    let cancelled = add_mask_test_output(&db, &key_manager, 2_000);
+    set_status(&cancelled, OutputStatus::CancelledInbound);
+    let encumbered_spent = add_mask_test_output(&db, &key_manager, 2_000);
+    set_status(&encumbered_spent, OutputStatus::EncumberedToBeSpent);
+
+    let burn_uo = make_input(
+        &mut rand::rng(),
+        MicroMinotari::from(2_000),
+        &OutputFeatures {
+            output_type: OutputType::Burn,
+            ..Default::default()
+        },
+        key_manager.key_manager(),
+    );
+    let burn = DbWalletOutput::from_wallet_output(burn_uo, None, OutputSource::Burn, None, None);
+    db.add_unspent_output(burn.clone(), &key_manager).unwrap();
+    db.mark_outputs_as_unspent(vec![(burn.hash, true)]).unwrap();
+
+    let pending_recv = add_mask_test_output(&db, &key_manager, 3_000);
+    set_status(&pending_recv, OutputStatus::EncumberedToBeReceived);
+
+    let selected_non_spendable = db
+        .fetch_unspent_outputs_for_spending(
+            &UtxoSelectionCriteria::must_include(vec![
+                spent.commitment,
+                invalid.commitment,
+                cancelled.commitment,
+                encumbered_spent.commitment,
+                burn.commitment,
+            ]),
+            MicroMinotari::from(500),
+            None,
+            &key_manager,
+        )
+        .unwrap();
+    assert!(selected_non_spendable.is_empty());
+
+    let selected_cpfp = db
+        .fetch_unspent_outputs_for_spending(
+            &UtxoSelectionCriteria::must_include(vec![pending_recv.commitment.clone()]),
+            MicroMinotari::from(500),
+            None,
+            &key_manager,
+        )
+        .unwrap();
+    assert_eq!(selected_cpfp.len(), 1);
+    assert_eq!(selected_cpfp[0].commitment, pending_recv.commitment);
+}
+
+#[tokio::test]
+async fn test_range_limited_and_coin_buckets_exclude_non_standard_and_multisig_outputs() {
+    use tari_transaction_components::transaction_components::OutputType;
+
+    let (connection, _tempdir) = get_temp_sqlite_database_connection();
+    let db = OutputManagerDatabase::new(OutputManagerSqliteDatabase::new(connection));
+    let key_manager = create_new_random_key_manager().await.unwrap();
+
+    let std_uo = make_input(
+        &mut rand::rng(),
+        MicroMinotari::from(200),
+        &OutputFeatures::default(),
+        key_manager.key_manager(),
+    );
+    let std_kmo = DbWalletOutput::from_wallet_output(std_uo, None, OutputSource::Standard, None, None);
+    db.add_unspent_output(std_kmo.clone(), &key_manager).unwrap();
+
+    let burn_uo = make_input(
+        &mut rand::rng(),
+        MicroMinotari::from(210),
+        &OutputFeatures {
+            output_type: OutputType::Burn,
+            ..Default::default()
+        },
+        key_manager.key_manager(),
+    );
+    let burn_kmo = DbWalletOutput::from_wallet_output(burn_uo, None, OutputSource::Burn, None, None);
+    db.add_unspent_output(burn_kmo.clone(), &key_manager).unwrap();
+
+    let vn_uo = make_input(
+        &mut rand::rng(),
+        MicroMinotari::from(220),
+        &OutputFeatures {
+            output_type: OutputType::ValidatorNodeRegistration,
+            ..Default::default()
+        },
+        key_manager.key_manager(),
+    );
+    let vn_kmo = DbWalletOutput::from_wallet_output(vn_uo, None, OutputSource::ValidatorNodeRegistration, None, None);
+    db.add_unspent_output(vn_kmo.clone(), &key_manager).unwrap();
+
+    let msig_uo = make_input(
+        &mut rand::rng(),
+        MicroMinotari::from(230),
+        &OutputFeatures::default(),
+        key_manager.key_manager(),
+    );
+    let msig_kmo = DbWalletOutput::from_wallet_output(msig_uo, None, OutputSource::Multisig, None, None);
+    db.add_unspent_output(msig_kmo.clone(), &key_manager).unwrap();
+
+    db.mark_outputs_as_unspent(vec![
+        (std_kmo.hash, true),
+        (burn_kmo.hash, true),
+        (vn_kmo.hash, true),
+        (msig_kmo.hash, true),
+    ])
+    .unwrap();
+
+    let buckets = db.count_outputs_in_ranges(vec![100..500, 500..1000], None).unwrap();
+    assert_eq!(buckets[0].number_of_outputs, 1);
+    assert_eq!(buckets[0].total_value, 200);
+    assert_eq!(buckets[1].number_of_outputs, 0);
+
+    let (selected, total) = db
+        .get_range_limited_outputs_for_spending(
+            &UtxoSelectionCriteria {
+                range_limit: Some(RangeLimit {
+                    range: 100..500,
+                    transaction_input_limit: 10,
+                    target_minimum_amount: 150,
+                }),
+                ..Default::default()
+            },
+            None,
+            &key_manager,
+        )
+        .unwrap();
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].commitment, std_kmo.commitment);
+    assert_eq!(total, MicroMinotari::from(200));
+}
+
+#[tokio::test]
+async fn test_get_balance_payment_id_excludes_burn_and_includes_mined_unconfirmed_coinbase() {
+    use minotari_wallet::output_manager_service::storage::sqlite_db::OutputSql;
+    use tari_transaction_components::transaction_components::OutputType;
+
+    let (connection, _tempdir) = get_temp_sqlite_database_connection();
+    let db = OutputManagerDatabase::new(OutputManagerSqliteDatabase::new(connection.clone()));
+    let key_manager = create_new_random_key_manager().await.unwrap();
+
+    let memo = MemoField::new_open_from_string("order-42", TxType::Burn).unwrap();
+    let user_pid = memo.payment_id_as_bytes();
+
+    let burn_uo = make_input(
+        &mut rand::rng(),
+        MicroMinotari::from(9_000),
+        &OutputFeatures {
+            output_type: OutputType::Burn,
+            ..Default::default()
+        },
+        key_manager.key_manager(),
+    );
+    let mut burn_kmo = DbWalletOutput::from_wallet_output(burn_uo, None, OutputSource::Burn, None, None);
+    burn_kmo.payment_id = memo.clone();
+    db.add_unspent_output(burn_kmo.clone(), &key_manager).unwrap();
+    db.mark_outputs_as_unspent(vec![(burn_kmo.hash, true)]).unwrap();
+
+    let cb_memo = MemoField::new_open_from_string("order-42", TxType::Coinbase).unwrap();
+    let cb_uo = make_input(
+        &mut rand::rng(),
+        MicroMinotari::from(6_000),
+        &OutputFeatures {
+            output_type: OutputType::Coinbase,
+            ..Default::default()
+        },
+        key_manager.key_manager(),
+    );
+    let mut cb_kmo = DbWalletOutput::from_wallet_output(cb_uo, None, OutputSource::Coinbase, None, None);
+    cb_kmo.payment_id = cb_memo;
+    db.add_unspent_output(cb_kmo.clone(), &key_manager).unwrap();
+    // Leave cb_kmo in UnspentMinedUnconfirmed (the initial status of add_unspent_output).
+
+    let pid_balance = db.get_balance_payment_id(Some(10), user_pid).unwrap();
+    assert_eq!(pid_balance.available_balance, MicroMinotari::zero());
+    assert_eq!(pid_balance.pending_incoming_balance, MicroMinotari::from(6_000));
+
+    let mut conn = connection.get_pooled_connection().unwrap();
+    assert!(OutputSql::verify_outputs_exist(&[], &mut conn).unwrap());
+    assert!(OutputSql::verify_outputs_exist(&[burn_kmo.commitment.clone(), burn_kmo.commitment], &mut conn).unwrap());
+}

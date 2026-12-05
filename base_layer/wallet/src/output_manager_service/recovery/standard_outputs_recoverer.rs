@@ -96,7 +96,7 @@ where
                 };
 
             let hash = output.hash();
-            let uo = WalletOutput::new_from_transaction_output(
+            let mut uo = WalletOutput::new_from_transaction_output(
                 committed_value,
                 commitment_mask,
                 payment_id,
@@ -104,6 +104,9 @@ where
                 input_data,
                 script_key,
             );
+            if let Some(known_script) = known_script_index.and_then(|index| known_scripts.get(index)) {
+                uo.set_script_lock_height(known_script.script_lock_height);
+            }
 
             rewound_outputs.push((uo, known_script_index.is_some(), hash, provenance));
         }
@@ -333,5 +336,84 @@ mod test {
             .create_encrypted_key(PrivateKey::random(&mut rand::rng()), None)
             .unwrap();
         assert!(!legacy_script_key.is_ledger_key());
+    }
+
+    #[tokio::test]
+    async fn known_script_recovery_preserves_script_lock_height_in_output_and_db() {
+        use blake2::Blake2b;
+        use digest::consts::U32;
+        use tari_script::{ExecutionStack, push_pubkey_script};
+        use tari_transaction_components::{
+            test_helpers::{TestParams, create_wallet_output_with_data},
+            transaction_components::OutputFeatures,
+        };
+
+        use crate::{
+            output_manager_service::storage::{
+                database::OutputManagerDatabase,
+                models::KnownOneSidedPaymentScript,
+                sqlite_db::{OutputManagerSqliteDatabase, ReceivedOutputInfoForBatch},
+            },
+            storage::sqlite_utilities::run_migration_and_create_sqlite_memory_connection,
+        };
+
+        let connection = run_migration_and_create_sqlite_memory_connection().unwrap();
+        let db = OutputManagerDatabase::new(OutputManagerSqliteDatabase::new(connection));
+        let key_manager = create_new_random_key_manager().await.unwrap();
+
+        let spend_key = key_manager.get_spend_key();
+        let script = push_pubkey_script(&spend_key.pub_key);
+        let script_hash = script.as_hash::<Blake2b<U32>>().unwrap().to_vec();
+        let lock_height = 500u64;
+        db.add_known_script(
+            KnownOneSidedPaymentScript {
+                script_hash,
+                script_key_id: spend_key.key_id,
+                script: script.clone(),
+                input: ExecutionStack::default(),
+                script_lock_height: lock_height,
+            },
+            &key_manager,
+        )
+        .unwrap();
+
+        let params = TestParams::new(key_manager.key_manager());
+        let value = MicroMinotari::from(25_000);
+        let wallet_output = create_wallet_output_with_data(
+            script,
+            OutputFeatures::default(),
+            &params,
+            value,
+            key_manager.key_manager(),
+        )
+        .unwrap();
+        let tx_output = wallet_output.to_transaction_output().unwrap();
+
+        let mut recoverer = StandardUtxoRecoverer::new(key_manager.clone(), db.clone());
+        let recovered = recoverer.scan_and_recover_outputs(vec![tx_output]).await.unwrap();
+        assert_eq!(recovered.len(), 1);
+        let first_recovered = recovered.first().unwrap();
+        assert_eq!(first_recovered.output.script_lock_height(), lock_height);
+
+        let commitment = first_recovered.output.commitment().clone();
+        db.set_received_outputs_mined_height_and_statuses(vec![ReceivedOutputInfoForBatch {
+            commitment: commitment.clone(),
+            mined_height: 10,
+            mined_in_block: FixedHash::from([2u8; 32]),
+            confirmed: true,
+            mined_timestamp: 1_700_000_000,
+        }])
+        .unwrap();
+
+        let stored = db.fetch_by_commitment(commitment, &key_manager).unwrap();
+        assert_eq!(stored.wallet_output.script_lock_height(), lock_height);
+
+        let locked_balance = db.get_balance(Some(100)).unwrap();
+        assert_eq!(locked_balance.available_balance, MicroMinotari::zero());
+        assert_eq!(locked_balance.time_locked_balance, Some(value));
+
+        let unlocked_balance = db.get_balance(Some(lock_height)).unwrap();
+        assert_eq!(unlocked_balance.available_balance, value);
+        assert_eq!(unlocked_balance.time_locked_balance, Some(MicroMinotari::zero()));
     }
 }
